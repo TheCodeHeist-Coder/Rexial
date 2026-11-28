@@ -55,7 +55,7 @@ export const inviteCoOrganizerController = async (req: Request, res: Response) =
         const inviteToken = uuidv4();
 
         // if the user exists already then simply it added to that user as co-organizer otherwise create a new user...
-        await prisma.quizOrganizer.create({
+        const invite = await prisma.quizOrganizer.create({
             data: {
                 quizId: quizId as string,
                 userId: targetUser ? targetUser.id : null,
@@ -73,8 +73,14 @@ export const inviteCoOrganizerController = async (req: Request, res: Response) =
         console.log("Invite email is: ", email);
 
         // now define a function to send the mail to the co-organizer
-        await sendInviteEmail(email, quiz.title, inviteUrl);
-
+        try {
+            await sendInviteEmail(email, quiz.title, inviteUrl);
+        } catch (error) {
+            console.log('Error while sending email', error);
+            // remove the pending row, otherwise every retry answers "Already invited"
+            await prisma.quizOrganizer.delete({ where: { id: invite.id } });
+            return errorResponse(res, 502, 'Could not send the invitation email. Please try again.');
+        }
 
 
         return res.status(200).json({
