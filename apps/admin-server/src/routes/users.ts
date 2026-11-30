@@ -139,7 +139,7 @@ router.get("/:id", async (req, res) => {
     if (!user) return res.status(404).json({ error: "User not found" });
 
     const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    const [recentRequests, requests30d, ips, correct] = await Promise.all([
+    const [recentRequests, requests30d, ips, score, answered, correct] = await Promise.all([
         prisma.apiRequestLog.findMany({
             where: { userId: user.id },
             orderBy: { createdAt: "desc" },
@@ -155,9 +155,11 @@ router.get("/:id", async (req, res) => {
             orderBy: { _max: { createdAt: "desc" } },
             take: 10,
         }),
+        // Totals cover every game; `participants` above is only the latest 50.
+        prisma.participant.aggregate({ where: { userId: user.id }, _sum: { score: true } }),
+        prisma.participantAnswer.count({ where: { participant: { userId: user.id } } }),
         prisma.participantAnswer.count({ where: { participant: { userId: user.id }, isCorrect: true } }),
     ]);
-    const answered = user.participants.reduce((sum, p) => sum + p._count.answers, 0);
 
     res.json({
         id: user.id,
@@ -168,7 +170,7 @@ router.get("/:id", async (req, res) => {
         stats: {
             quizzesCreated: user._count.quizzes,
             quizzesPlayed: user._count.participants,
-            totalScore: user.participants.reduce((sum, p) => sum + p.score, 0),
+            totalScore: score._sum.score ?? 0,
             answered,
             correct,
             requests30d,

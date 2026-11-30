@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { isAxiosError } from 'axios';
 import { BiTrash } from 'react-icons/bi';
 import { BsStars } from 'react-icons/bs';
 import { LuLoader, LuRefreshCw } from 'react-icons/lu';
@@ -18,6 +19,7 @@ import { useAiRequest } from './useAiRequest';
 interface DraftQuestion extends GeneratedQuestion {
     id: number;
     selected: boolean;
+    timeLimit: string;
 }
 
 interface Props {
@@ -38,10 +40,11 @@ const MAX_TIME = 300;
 
 let nextDraftId = 1;
 
-const toDraft = (q: GeneratedQuestion): DraftQuestion => ({
+const toDraft = (q: GeneratedQuestion, timeLimit: string): DraftQuestion => ({
     ...q,
     id: nextDraftId++,
     selected: true,
+    timeLimit,
 });
 
 const chip = (active: boolean) =>
@@ -61,6 +64,7 @@ function GenerateQuizTab({ file, existingQuestions, onSave, onSaved, onClose }: 
     const [regeneratingId, setRegeneratingId] = useState<number | null>(null);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
+    const [failedDraftId, setFailedDraftId] = useState<number | null>(null);
 
     const generation = useAiRequest();
     const regeneration = useAiRequest();
@@ -73,6 +77,13 @@ function GenerateQuizTab({ file, existingQuestions, onSave, onSaved, onClose }: 
 
     const updateDraft = (id: number, patch: Partial<DraftQuestion>) => {
         setDrafts((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)));
+    };
+
+    // The batch control doubles as "set all": changing it updates every draft.
+    // An out-of-range value is still applied so saving reports it per draft.
+    const applyBatchTimeLimit = (value: string) => {
+        setTimeLimit(value);
+        setDrafts((prev) => prev.map((d) => ({ ...d, timeLimit: value })));
     };
 
     const setCorrect = (id: number, optIdx: number) => {
@@ -121,7 +132,7 @@ function GenerateQuizTab({ file, existingQuestions, onSave, onSaved, onClose }: 
             );
 
             // appended, so generating again never throws away unsaved work
-            setDrafts((prev) => [...prev, ...questions.map(toDraft)]);
+            setDrafts((prev) => [...prev, ...questions.map((q) => toDraft(q, timeLimit))]);
         } catch (err) {
             if (!isCancelled(err)) {
                 setError(genaiErrorMessage(err, 'Failed to generate questions.'));
@@ -151,7 +162,7 @@ function GenerateQuizTab({ file, existingQuestions, onSave, onSaved, onClose }: 
 
             if (replacement) {
                 setDrafts((prev) =>
-                    prev.map((d) => (d.id === draft.id ? toDraft(replacement) : d))
+                    prev.map((d) => (d.id === draft.id ? toDraft(replacement, draft.timeLimit) : d))
                 );
             }
         } catch (err) {
@@ -174,39 +185,54 @@ function GenerateQuizTab({ file, existingQuestions, onSave, onSaved, onClose }: 
 
         if (invalid) return setError('Every question and option needs text.');
 
-        const seconds = Number(timeLimit);
+        const invalidTime = chosen.find(
+            (q) =>
+                !Number.isInteger(Number(q.timeLimit)) || Number(q.timeLimit) < MIN_TIME || Number(q.timeLimit) > MAX_TIME
+        );
 
-        if (!Number.isInteger(seconds) || seconds < MIN_TIME || seconds > MAX_TIME) {
+        if (invalidTime) {
+            const position = chosen.indexOf(invalidTime) + 1;
             return setError(
-                `Time per question must be a whole number from ${MIN_TIME} to ${MAX_TIME} seconds.`
+                `Question ${position} ("${invalidTime.text.slice(0, 50)}") needs a whole-number time limit from ${MIN_TIME} to ${MAX_TIME} seconds.`
             );
         }
 
         setSaving(true);
         setError('');
+        setFailedDraftId(null);
 
         let saved = 0;
 
         try {
-            // Saved sequentially: the API takes one question per request,
-            // and this keeps ordering stable in the quiz. Each question
-            // leaves the list as soon as it is stored, so a retry after a
-            // failure never saves it twice.
+            // Remove only confirmed saves, so retrying won't submit those drafts again.
             for (const q of chosen) {
-                await onSave(q, seconds);
+                try {
+                    await onSave(q, Number(q.timeLimit));
+                } catch (err) {
+                    const response = isAxiosError<{ error?: unknown }>(err) ? err.response : undefined;
+                    const status = response?.status;
+                    const detail = typeof response?.data?.error === 'string' ? response.data.error : '';
+                    let reason = 'The highlighted question could not be saved. Check the quiz before retrying.';
+
+                    if (status === 400 || status === 422) {
+                        reason = `${detail || 'The quiz rejected the highlighted question.'} Edit it before retrying.`;
+                    } else if (status === 401 || status === 403) {
+                        reason = `${detail || 'Your account could not save questions to this quiz.'} Check that you are signed in as an organizer.`;
+                    } else if (isAxiosError(err) && !response) {
+                        reason = 'The connection was interrupted. Check whether the highlighted question reached the quiz before retrying.';
+                    }
+
+                    if (saved > 0) onSaved();
+                    setFailedDraftId(q.id);
+                    setError(`Saved ${saved} of ${chosen.length} questions. ${reason}`);
+                    return;
+                }
                 saved += 1;
                 setDrafts((prev) => prev.filter((d) => d.id !== q.id));
             }
 
             onSaved();
             onClose();
-        } catch {
-            if (saved > 0) onSaved();
-
-            setError(
-                `Saved ${saved} of ${chosen.length} questions. The rest are still ` +
-                    'below. Try adding them again.'
-            );
         } finally {
             setSaving(false);
         }
@@ -342,7 +368,7 @@ function GenerateQuizTab({ file, existingQuestions, onSave, onSaved, onClose }: 
                                         key={t}
                                         type="button"
                                         aria-pressed={timeLimit === String(t)}
-                                        onClick={() => setTimeLimit(String(t))}
+                                        onClick={() => applyBatchTimeLimit(String(t))}
                                         className={`py-1.5 px-2.5 rounded-lg border text-xs font-bold cursor-pointer ${
                                             timeLimit === String(t)
                                                 ? 'bg-green-600/30 border-green-500 text-green-200'
@@ -359,7 +385,7 @@ function GenerateQuizTab({ file, existingQuestions, onSave, onSaved, onClose }: 
                                     max={MAX_TIME}
                                     className="text-center bg-green-800/20 outline-none border border-green-800 w-16 py-1.5 text-gray-50 font-extrabold rounded-lg"
                                     value={timeLimit}
-                                    onChange={(e) => setTimeLimit(e.target.value)}
+                                    onChange={(e) => applyBatchTimeLimit(e.target.value)}
                                 />
                                 <span className="text-xs text-green-500 tracking-widest font-bold">
                                     SECS EACH
@@ -380,17 +406,25 @@ function GenerateQuizTab({ file, existingQuestions, onSave, onSaved, onClose }: 
                     <div className="space-y-4">
                         {drafts.map((q) => {
                             const regenerating = regeneratingId === q.id;
+                            const failed = failedDraftId === q.id;
 
                             return (
                                 <div
                                     key={q.id}
                                     data-testid="draft"
                                     className={`rounded-xl border py-5 px-6 transition-colors ${
-                                        q.selected
+                                        failed
+                                            ? 'bg-rose-900/10 border-rose-500'
+                                            : q.selected
                                             ? 'bg-zinc-900/50 border-purple-800/40'
                                             : 'bg-zinc-900/20 border-gray-800/40 opacity-50'
                                     } ${regenerating ? 'animate-pulse' : ''}`}
                                 >
+                                    {failed && (
+                                        <p className="mb-3 text-sm font-semibold text-rose-300">
+                                            This question could not be saved
+                                        </p>
+                                    )}
                                     <div className="flex items-start gap-4 mb-4">
                                         <input
                                             type="checkbox"
@@ -426,6 +460,19 @@ function GenerateQuizTab({ file, existingQuestions, onSave, onSaved, onClose }: 
                                             <option value="Medium">Medium</option>
                                             <option value="High">High</option>
                                         </select>
+
+                                        <input
+                                            type="number"
+                                            aria-label="Seconds for this question"
+                                            min={MIN_TIME}
+                                            max={MAX_TIME}
+                                            value={q.timeLimit}
+                                            onChange={(e) =>
+                                                updateDraft(q.id, { timeLimit: e.target.value })
+                                            }
+                                            disabled={busy}
+                                            className="w-16 shrink-0 text-center text-xs px-2 py-1 rounded border border-green-800/60 bg-zinc-900 text-green-200 font-bold outline-none"
+                                        />
 
                                         <button
                                             type="button"

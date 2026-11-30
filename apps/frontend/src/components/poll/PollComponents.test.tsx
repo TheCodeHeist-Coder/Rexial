@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import CreatePollModal from "./CreatePollModal";
 import ActivePollOverlay from "./ActivePollOverlay";
+import RecordedPollsList from "./RecordedPollsList";
 import RecordedPollsModal from "./RecordedPollsModal";
 import type { Poll } from "./types";
 
@@ -54,6 +55,24 @@ describe("CreatePollModal", () => {
 
     expect(onSubmit).not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toHaveTextContent(/Please provide a question/i);
+  });
+
+  it("blocks launch while a poll is active and re-enables it when that poll ends", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    const props = { isOpen: true, onClose: vi.fn(), onSubmit };
+    const { rerender } = render(<CreatePollModal {...props} hasActivePoll />);
+    await user.click(screen.getByRole("button", { name: /Yes \/ No/i }));
+    const launch = screen.getByRole("button", { name: /Launch Poll/i });
+    expect(launch).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent(/End the current poll/i);
+    await user.click(launch);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    rerender(<CreatePollModal {...props} hasActivePoll={false} />);
+    expect(launch).toBeEnabled();
+    await user.click(launch);
+    expect(onSubmit).toHaveBeenCalledOnce();
   });
 
   it("submits valid poll data with duration and cleaned options", async () => {
@@ -193,6 +212,51 @@ describe("ActivePollOverlay", () => {
     expect(screen.getByText(/Recorded/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Record Result/i })).not.toBeInTheDocument();
   });
+
+  it("shows remaining countdown from createdAt and duration when joining late", () => {
+    const now = Date.now();
+    const timedPoll: Poll = {
+      ...samplePoll,
+      duration: 30,
+      createdAt: now - 12_000,
+    };
+
+    render(
+      <ActivePollOverlay
+        poll={timedPoll}
+        isOrganizer={false}
+        onVote={vi.fn()}
+        onEndPoll={vi.fn()}
+        onRecordPoll={vi.fn()}
+        onDismissPoll={vi.fn()}
+        isConnected={true}
+      />
+    );
+
+    expect(screen.getByText("18s")).toBeInTheDocument();
+  });
+
+  it("clamps countdown to poll.duration if createdAt is slightly ahead of client clock", () => {
+    const futurePoll: Poll = {
+      ...samplePoll,
+      duration: 30,
+      createdAt: Date.now() + 5_000,
+    };
+
+    render(
+      <ActivePollOverlay
+        poll={futurePoll}
+        isOrganizer={false}
+        onVote={vi.fn()}
+        onEndPoll={vi.fn()}
+        onRecordPoll={vi.fn()}
+        onDismissPoll={vi.fn()}
+        isConnected={true}
+      />
+    );
+
+    expect(screen.getByText("30s")).toBeInTheDocument();
+  });
 });
 
 describe("RecordedPollsModal", () => {
@@ -226,5 +290,42 @@ describe("RecordedPollsModal", () => {
     expect(screen.getByText("67%")).toBeInTheDocument();
     expect(screen.getByText("33%")).toBeInTheDocument();
     expect(screen.getByText("Q#1")).toBeInTheDocument();
+  });
+});
+
+describe("RecordedPollsList", () => {
+  it("supports custom empty copy and renders zero-vote polls safely", () => {
+    const { rerender } = render(
+      <RecordedPollsList
+        polls={[]}
+        emptyTitle="No polls were recorded in this session"
+        emptyDescription="Only explicitly saved polls appear here."
+      />
+    );
+    expect(screen.getByText("No polls were recorded in this session")).toBeInTheDocument();
+    expect(screen.getByText("Only explicitly saved polls appear here.")).toBeInTheDocument();
+
+    rerender(
+      <RecordedPollsList
+        polls={[
+          {
+            id: "poll-zero",
+            sessionId: "sess-1",
+            question: "Zero votes?",
+            status: "ENDED",
+            isRecorded: true,
+            totalVotes: 0,
+            createdAt: Date.now(),
+            options: [
+              { id: "o1", text: "Yes", order: 0, voteCount: 0, percentage: 0 },
+              { id: "o2", text: "No", order: 1, voteCount: 0, percentage: 0 },
+            ],
+          },
+        ]}
+      />
+    );
+    expect(screen.getByText("Zero votes?")).toBeInTheDocument();
+    expect(screen.getByText("0 votes")).toBeInTheDocument();
+    expect(screen.getAllByText("0%")).toHaveLength(2);
   });
 });

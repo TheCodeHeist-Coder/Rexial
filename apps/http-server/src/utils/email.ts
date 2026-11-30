@@ -20,22 +20,17 @@ export const sendInviteEmail = async (to: string, quizTitle: string, inviteUrl: 
         return;
     }
 
-    try {
-        const info = await transporter.sendMail({
-
-            from: `"Rexial" <${user}>`,
-            to,
-            subject: `You have been invited to co-organize: ${quizTitle}`,
-            html: `<div style="font-family:sans-serif">
+    // Errors are left to the caller, which must not report a failed invite as sent.
+    await transporter.sendMail({
+        from: `"Rexial" <${user}>`,
+        to,
+        subject: `You have been invited to co-organize: ${quizTitle}`,
+        html: `<div style="font-family:sans-serif">
   <h2>You're invited to collaborate 🎉</h2>
   <p><b>${quizTitle}</b></p>
   <a href="${inviteUrl}" style="padding:10px 16px;background:#ec4899;color:white;border-radius:6px;text-decoration:none;">
     Accept Invite
   </a>
 </div>`
-        });
-    } catch (error) {
-
-        console.log('Error while sending email', error);
-    }
+    });
 }
