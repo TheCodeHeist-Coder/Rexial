@@ -23,6 +23,8 @@ import {
     currentQuestionKey,
     closeQuestionWindow,
     finishQuestionEarly,
+    markQuestionAsked,
+    showStandings,
 } from "./timeManager.js";
 import { enqueueAnswer, countAnswered, drainSession } from "./answerQueue.js";
 import {
@@ -199,6 +201,19 @@ async function sendQuizStateSnapshot(client: Client, sessionId: string) {
 }
 
 
+/** Replay an in-flight active poll to a joining or reconnecting socket. */
+function sendActivePollOnJoin(client: Client, sessionId: string) {
+    if (client.ws.readyState !== WebSocket.OPEN) return;
+    const active = getActivePoll(sessionId);
+    if (active && active.status === 'ACTIVE') {
+        client.ws.send(JSON.stringify({
+            type: 'poll:started',
+            payload: { poll: sanitizePoll(active, client.participantId) },
+        }));
+    }
+}
+
+
 export const handleMessage = async (client: Client, data: any) => {
     const { type, payload } = data;
 
@@ -288,6 +303,7 @@ export const handleMessage = async (client: Client, data: any) => {
                 if (session?.status === 'IN_PROGRESS') {
                     await sendQuizStateSnapshot(client, sessionId);
                 }
+                sendActivePollOnJoin(client, sessionId);
             } else if (role === 'PARTICIPANT' && participantId) {
                 const participant = await prisma.participant.findUnique({
                     where: { id: participantId }
@@ -326,6 +342,7 @@ export const handleMessage = async (client: Client, data: any) => {
                 if (session?.status === 'IN_PROGRESS') {
                     await sendQuizStateSnapshot(client, sessionId);
                 }
+                sendActivePollOnJoin(client, sessionId);
             }
             break;
         }
@@ -434,6 +451,8 @@ export const handleMessage = async (client: Client, data: any) => {
                 }))
             }
 
+            await markQuestionAsked(sessionId, questionIndex);
+
             broadcastToSession(sessionId, 'quiz:question', { question: sanitizedQuestion })
 
             // Open the progress bar at zero rather than letting it appear
@@ -458,6 +477,14 @@ export const handleMessage = async (client: Client, data: any) => {
             }
 
             await startQuestionTimer(sessionId, questionIndex)
+            break;
+        }
+
+        case 'quiz:show-leaderboard': {
+            const sessionId = authorizeOrganizerAction(client, payload);
+            if (!sessionId) break;
+
+            await showStandings(sessionId);
             break;
         }
 
@@ -620,9 +647,9 @@ export const handleMessage = async (client: Client, data: any) => {
             // cleared.
             const leaderboard = await getCachedLeaderboard(sessionId);
 
-            await endQuizSession(sessionId);
             await clearSessionCache(sessionId);
-            clearSessionPolls(sessionId);
+            await clearSessionPolls(sessionId);
+            await endQuizSession(sessionId);
 
             broadcastToSession(sessionId, 'quiz:leaderboard', { leaderboard });
             broadcastToSession(sessionId, 'quiz:ended');
@@ -671,21 +698,32 @@ export const handleMessage = async (client: Client, data: any) => {
                 break;
             }
 
-            const poll = createPoll(
-                sessionId,
-                question,
-                options,
-                questionIndex,
-                duration,
-                () => {
-                    const expired = getActivePoll(sessionId);
-                    if (expired) {
-                        broadcastToSession(sessionId, 'poll:ended', {
-                            poll: sanitizePoll(expired),
-                        });
+            let poll;
+            try {
+                poll = await createPoll(
+                    sessionId,
+                    question,
+                    options,
+                    questionIndex,
+                    duration,
+                    () => {
+                        const expired = getActivePoll(sessionId);
+                        if (expired) {
+                            broadcastToSession(sessionId, 'poll:ended', {
+                                poll: sanitizePoll(expired),
+                            });
+                        }
                     }
-                }
-            );
+                );
+            } catch (err) {
+                console.error(`[pollManager] Failed to create poll for session ${sessionId}:`, err);
+                sendError(client, 'POLL_PERSISTENCE_FAILED', 'Could not save poll.');
+                break;
+            }
+            if (!poll) {
+                sendError(client, 'POLL_ALREADY_ACTIVE', 'End the current poll before starting another.');
+                break;
+            }
 
             broadcastToSession(sessionId, 'poll:started', {
                 poll: sanitizePoll(poll),
@@ -727,7 +765,14 @@ export const handleMessage = async (client: Client, data: any) => {
             const { pollId } = payload;
             if (!pollId) break;
 
-            const poll = endPoll(sessionId, pollId);
+            let poll;
+            try {
+                poll = await endPoll(sessionId, pollId);
+            } catch (err) {
+                console.error(`[pollManager] Failed to end poll ${pollId}:`, err);
+                sendError(client, 'POLL_PERSISTENCE_FAILED', 'Could not save poll results.');
+                break;
+            }
             if (!poll) break;
 
             broadcastToSession(sessionId, 'poll:ended', {

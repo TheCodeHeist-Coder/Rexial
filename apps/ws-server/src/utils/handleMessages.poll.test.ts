@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
         quizOrganizer: { findFirst: vi.fn() },
         quizSession: { updateMany: vi.fn(), update: vi.fn() },
         participant: { findUnique: vi.fn() },
-        poll: { upsert: vi.fn(), create: vi.fn(), findMany: vi.fn() },
+        poll: { create: vi.fn(), update: vi.fn(), findMany: vi.fn() },
     },
     broadcastToSession: vi.fn(),
     getCachedSession: vi.fn(),
@@ -51,6 +51,11 @@ vi.mock("./answerQueue.js", () => ({
     enqueueAnswer: vi.fn(),
     countAnswered: vi.fn(),
     drainSession: mocks.drainSession,
+}));
+vi.mock("./pollVoteQueue.js", () => ({
+    enqueuePollVote: vi.fn(() => true),
+    drainPollVotes: vi.fn(),
+    drainAllPollVotes: vi.fn(),
 }));
 
 import { handleMessage } from "./handleMessages.js";
@@ -106,10 +111,10 @@ async function joinedParticipant(participantId = "p-1"): Promise<Client> {
 }
 
 describe("Live polling feature", () => {
-    beforeEach(() => {
+    beforeEach(async () => {
         vi.clearAllMocks();
         sessionId = `sess-poll-${++nextSession}`;
-        clearSessionPolls(sessionId);
+        await clearSessionPolls(sessionId);
         process.env.JWT_SECRET = SECRET;
     });
 
@@ -137,6 +142,50 @@ describe("Live polling feature", () => {
         });
         expect(startEvents[0]?.payload.poll.options).toHaveLength(3);
         expect(startEvents[0]?.payload.poll.options[0].text).toBe("Yes, very");
+        expect(mocks.prisma.poll.create).toHaveBeenCalledWith(expect.objectContaining({
+            data: expect.objectContaining({
+                sessionId,
+                question: "Is this question too hard?",
+                options: {
+                    create: expect.arrayContaining([
+                        expect.objectContaining({ text: "Yes, very", order: 0, voteCount: 0 }),
+                    ]),
+                },
+            }),
+        }));
+    });
+
+    it("preserves the first poll's votes and expiry when a second launch is rejected", async () => {
+        vi.useFakeTimers();
+        try {
+            const host = await joinedHost();
+            const participant = await joinedParticipant();
+            const launch = {
+                sessionId, token: hostToken(), question: "First poll?", options: ["Yes", "No"], duration: 5,
+            };
+            await handleMessage(host, { type: "poll:create", payload: launch });
+            const first = broadcasts().find(event => event.type === "poll:started")?.payload.poll;
+            await handleMessage(participant, {
+                type: "poll:vote",
+                payload: { sessionId, pollId: first.id, optionId: first.options[0].id },
+            });
+
+            await handleMessage(host, {
+                type: "poll:create", payload: { ...launch, question: "Second poll?" },
+            });
+            expect(sent(host)).toContainEqual(expect.objectContaining({
+                type: "error",
+                payload: expect.objectContaining({ code: "POLL_ALREADY_ACTIVE" }),
+            }));
+            expect(broadcasts().filter(event => event.type === "poll:started")).toHaveLength(1);
+
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(broadcasts().find(event => event.type === "poll:ended")?.payload.poll)
+                .toMatchObject({ id: first.id, status: "ENDED", totalVotes: 1 });
+        } finally {
+            await clearSessionPolls(sessionId);
+            vi.useRealTimers();
+        }
     });
 
     it("rejects poll:create from a regular participant", async () => {
@@ -226,7 +275,7 @@ describe("Live polling feature", () => {
         expect(startEvents.length).toBe(1);
         expect(startEvents[0]?.payload.poll.options).toHaveLength(10);
         expect(startEvents[0]?.payload.poll.duration).toBe(600);
-        clearSessionPolls(sessionId);
+        await clearSessionPolls(sessionId);
     });
 
     it("allows participant to vote and updates percentages in real-time", async () => {
@@ -357,6 +406,10 @@ describe("Live polling feature", () => {
         const endEvents = broadcasts().filter(b => b.type === "poll:ended");
         expect(endEvents.length).toBe(1);
         expect(endEvents[0]?.payload.poll.status).toBe("ENDED");
+        expect(mocks.prisma.poll.update).toHaveBeenCalledWith(expect.objectContaining({
+            where: { id: pollStarted.id },
+            data: expect.objectContaining({ status: "ENDED", endedAt: expect.any(Date) }),
+        }));
 
         // Voting after end is rejected
         await handleMessage(p1, {
@@ -371,11 +424,20 @@ describe("Live polling feature", () => {
 
         const errors = sent(p1).filter(m => m.type === "error");
         expect(errors[0]?.payload.code).toBe("POLL_INACTIVE");
+
+        await handleMessage(host, {
+            type: "poll:create",
+            payload: { sessionId, token: hostToken(), question: "Next poll?", options: ["A", "B"] },
+        });
+        const starts = broadcasts().filter(event => event.type === "poll:started");
+        expect(starts).toHaveLength(2);
+        expect(starts[1]?.payload.poll).toMatchObject({ question: "Next poll?", status: "ACTIVE" });
+        expect(starts[1]?.payload.poll.id).not.toBe(pollStarted.id);
     });
 
     it("allows organizer to record the poll result at the moment", async () => {
         const host = await joinedHost();
-        mocks.prisma.poll.upsert.mockResolvedValue({ id: "saved-1" });
+        mocks.prisma.poll.update.mockResolvedValue({ id: "saved-1" });
 
         await handleMessage(host, {
             type: "poll:create",
@@ -402,12 +464,47 @@ describe("Live polling feature", () => {
         expect(recordEvents.length).toBe(1);
         expect(recordEvents[0]?.payload.pollId).toBe(pollStarted.id);
         expect(recordEvents[0]?.payload.poll.isRecorded).toBe(true);
-        expect(mocks.prisma.poll.upsert).toHaveBeenCalled();
+        expect(mocks.prisma.poll.update).toHaveBeenCalledWith({
+            where: { id: pollStarted.id },
+            data: { isRecorded: true, recordedAt: expect.any(Date) },
+        });
+    });
+
+    it("does not confirm a poll as recorded when the database update fails", async () => {
+        const host = await joinedHost();
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+        mocks.prisma.poll.update.mockRejectedValueOnce(new Error("database unavailable"));
+
+        try {
+            await handleMessage(host, {
+                type: "poll:create",
+                payload: {
+                    sessionId,
+                    token: hostToken(),
+                    question: "Important Poll",
+                    options: ["Yes", "No"],
+                },
+            });
+            const created = broadcasts().find((event) => event.type === "poll:started")?.payload.poll;
+
+            await handleMessage(host, {
+                type: "poll:record",
+                payload: { sessionId, token: hostToken(), pollId: created.id },
+            });
+
+            expect(broadcasts().some((event) => event.type === "poll:recorded")).toBe(false);
+            expect(sent(host)).toContainEqual(expect.objectContaining({
+                type: "error",
+                payload: expect.objectContaining({ code: "POLL_PERSISTENCE_FAILED" }),
+            }));
+        } finally {
+            log.mockRestore();
+        }
     });
 
     it("allows organizer to dismiss poll and get recorded polls", async () => {
         const host = await joinedHost();
-        mocks.prisma.poll.upsert.mockResolvedValue({ id: "saved-1" });
+        mocks.prisma.poll.update.mockResolvedValue({ id: "saved-1" });
 
         await handleMessage(host, {
             type: "poll:create",
@@ -455,5 +552,121 @@ describe("Live polling feature", () => {
 
         const dismissEvents = broadcasts().filter(b => b.type === "poll:dismissed");
         expect(dismissEvents.length).toBe(1);
+    });
+
+    it("sends poll:started to a late-joining participant while a poll is active", async () => {
+        const host = await joinedHost();
+
+        await handleMessage(host, {
+            type: "poll:create",
+            payload: {
+                sessionId,
+                token: hostToken(),
+                question: "Joined late?",
+                options: ["Yes", "No"],
+                duration: 60,
+            },
+        });
+
+        const late = makeClient({ participantId: "p-late" });
+        mocks.prisma.participant.findUnique.mockResolvedValue({ id: "p-late", username: "Late" });
+        await handleMessage(late, {
+            type: "join",
+            payload: { sessionId, role: "PARTICIPANT", participantId: "p-late" },
+        });
+
+        const replay = sent(late).find(m => m.type === "poll:started");
+        expect(replay).toBeDefined();
+        expect(replay?.payload.poll).toMatchObject({
+            question: "Joined late?",
+            status: "ACTIVE",
+            duration: 60,
+            votedOptionId: null,
+        });
+    });
+
+    it("restores votedOptionId when a participant reconnects after voting", async () => {
+        const host = await joinedHost();
+        const p1 = await joinedParticipant("p-1");
+
+        await handleMessage(host, {
+            type: "poll:create",
+            payload: {
+                sessionId,
+                token: hostToken(),
+                question: "Reconnect poll?",
+                options: ["Alpha", "Beta"],
+            },
+        });
+
+        const created = broadcasts().find(b => b.type === "poll:started")?.payload.poll;
+        const optAlpha = created.options[0].id;
+
+        await handleMessage(p1, {
+            type: "poll:vote",
+            payload: {
+                sessionId,
+                pollId: created.id,
+                optionId: optAlpha,
+                participantId: "p-1",
+            },
+        });
+
+        const reconnected = makeClient({ participantId: "p-1" });
+        mocks.prisma.participant.findUnique.mockResolvedValue({ id: "p-1", username: "Player" });
+        await handleMessage(reconnected, {
+            type: "join",
+            payload: { sessionId, role: "PARTICIPANT", participantId: "p-1" },
+        });
+
+        const replay = sent(reconnected).find(m => m.type === "poll:started");
+        expect(replay?.payload.poll.votedOptionId).toBe(optAlpha);
+        expect(replay?.payload.poll.totalVotes).toBe(1);
+    });
+
+    it("replays poll:started to an organizer who reloads and ignores ended polls", async () => {
+        const host = await joinedHost();
+
+        await handleMessage(host, {
+            type: "poll:create",
+            payload: {
+                sessionId,
+                token: hostToken(),
+                question: "Host reload poll?",
+                options: ["Keep", "Skip"],
+                duration: 45,
+            },
+        });
+
+        const created = broadcasts().find(b => b.type === "poll:started")?.payload.poll;
+
+        const reloadedHost = makeClient();
+        mocks.prisma.quizOrganizer.findFirst.mockResolvedValue({ id: "org-1" });
+        await handleMessage(reloadedHost, {
+            type: "join",
+            payload: { sessionId, role: "ORGANIZER", token: hostToken() },
+        });
+
+        const hostReplay = sent(reloadedHost).find(m => m.type === "poll:started");
+        expect(hostReplay?.payload.poll).toMatchObject({
+            id: created.id,
+            status: "ACTIVE",
+            duration: 45,
+            votedOptionId: null,
+        });
+
+        await handleMessage(host, {
+            type: "poll:end",
+            payload: { sessionId, token: hostToken(), pollId: created.id },
+        });
+
+        const afterEnd = makeClient({ participantId: "p-after" });
+        mocks.prisma.participant.findUnique.mockResolvedValue({ id: "p-after", username: "After" });
+        await handleMessage(afterEnd, {
+            type: "join",
+            payload: { sessionId, role: "PARTICIPANT", participantId: "p-after" },
+        });
+
+        expect(sent(afterEnd).find(m => m.type === "poll:started")).toBeUndefined();
     });
 });
